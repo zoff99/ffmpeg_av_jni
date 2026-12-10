@@ -919,7 +919,7 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
         //   sh.rnnn  Speech in a reasonable recording environment.
         //
         // Chain:
-        //   abuffer -> aformat(fltp/48k/mono) -> volume(+12dB) -> arnndn(lq.rnnn)
+        //   abuffer -> aformat(fltp/48k/mono) -> volume(+12dB) -> arnndn(mp.rnnn)
         //           -> afftdn -> speechnorm(gentle) -> aformat(s16/48k/mono)
         //           -> abuffersink
         int err = 0;
@@ -969,6 +969,10 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
         }
 
         // ---------- arnndn: RNNoise neural noise suppression ----------
+        // mp.rnnn is the default: it keeps speech audible even when the noise
+        // is louder than the speaker (e.g. a nearby vacuum). lq.rnnn removes
+        // more noise in quiet rooms but can suppress the speaker itself when
+        // the noise is much louder than the speech.
         if (err >= 0)
         {
             if (resources_dir_path != NULL && resources_dir_path[0] != '\0')
@@ -983,11 +987,11 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
                 {
                     separator = "/";
                 }
-                snprintf(args_strbuf, sizeof(args_strbuf), "m=%s%slq.rnnn", resources_dir_path, separator);
+                snprintf(args_strbuf, sizeof(args_strbuf), "m=%s%smp.rnnn", resources_dir_path, separator);
             }
             else
             {
-                snprintf(args_strbuf, sizeof(args_strbuf), "m=lq.rnnn");
+                snprintf(args_strbuf, sizeof(args_strbuf), "m=mp.rnnn");
             }
             fprintf(stderr, "arnndn filter: %s\n", args_strbuf);
             err = add_audio_filter(filter_graph, "arnndn", args_strbuf, &noisefilter_ctx);
