@@ -779,6 +779,24 @@ static void *ffmpeg_thread_video_in_capture_func(void *data)
     return NULL;
 }
 
+// Create one audio filter by name, initialise it with the given argument
+// string, and add it to the graph. Returns 0 on success or a negative
+// AVERROR code on failure. On failure *filter_ctx is set to NULL so the
+// caller can detect the problem. Keeping this in one place means every
+// filter is checked the same way, and a filter that is missing from this
+// build can never crash the graph setup.
+static int add_audio_filter(AVFilterGraph *graph, const char *name, const char *args, AVFilterContext **filter_ctx)
+{
+    *filter_ctx = NULL;
+    AVFilter *filter = avfilter_get_by_name(name);
+    if (filter == NULL)
+    {
+        fprintf(stderr, "audio filter '%s' is not available in this build\n", name);
+        return AVERROR(EINVAL);
+    }
+    return avfilter_graph_create_filter(filter_ctx, filter, name, args, NULL, graph);
+}
+
 static void *ffmpeg_thread_audio_in_capture_func(void *data)
 {
     AVPacket packet;
@@ -789,7 +807,6 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
     int audio_delay_in_bytes = 0;
     uint8_t **converted_samples = NULL;
     int use_filter = 0;
-    int filter_init_error = 0;
 
     if (global_audio_codec_ctx == NULL) {
         fprintf(stderr, "audio codec is NULL\n");
@@ -878,211 +895,186 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
 
     // ------------ create filter ------------
     AVFilterContext *abuffer_ctx = NULL;
-    AVFilterContext *aformat_ctx = NULL;
     AVFilterContext *abuffersink_ctx = NULL;
-    AVFilterGraph *filter_graph = NULL;
-    filter_graph = avfilter_graph_alloc();
-    if (!filter_graph) {
+    AVFilterGraph *filter_graph = avfilter_graph_alloc();
+    if (filter_graph == NULL)
+    {
         fprintf(stderr, "ERROR: unable to create filter graph\n");
-    } else {
-
-        // ---------- here is the actual filter ----------
+    }
+    else
+    {
+        // ---------- noise suppression filter chain ----------
+        //
+        // Build the chain one filter at a time. add_audio_filter() checks that
+        // each filter exists in this build and reports errors through 'err'.
+        // We only link and configure the graph when every filter was created.
+        // If anything fails we free the graph and fall back to the unfiltered
+        // path instead of crashing.
         //
         // HINT: get filter files from: https://github.com/GregorR/rnnoise-models
+        //   bd.rnnn  Voice in a reasonable recording environment.
+        //   cb.rnnn  General use in a reasonable recording environment.
+        //   lq.rnnn  Voice in a noisy recording environment.
+        //   mp.rnnn  General use in a noisy recording environment.
+        //   sh.rnnn  Speech in a reasonable recording environment.
         //
-        // bd.rnnn  Voice in a reasonable recording environment. Fans, AC, computers, etc.
-        // cb.rnnn  General use in a reasonable recording environment. Fans, AC, computers, etc.
-        // lq.rnnn  Voice in a noisy recording environment.
-        // mp.rnnn  General use in a noisy recording environment.
-        // sh.rnnn  Speech in a reasonable recording environment. Fans, AC, computers, etc.
-        //            Note that "speech" means speech, not other human sounds; laughter, coughing, etc are not included.
-        //
-        AVFilter *noisefilter = avfilter_get_by_name("arnndn");
+        // Chain:
+        //   abuffer -> aformat(fltp/48k/mono) -> volume(+12dB) -> arnndn(lq.rnnn)
+        //           -> afftdn -> speechnorm(gentle) -> aformat(s16/48k/mono)
+        //           -> abuffersink
+        int err = 0;
+        char args_strbuf[512];
+
+        AVFilterContext *aformat_in_ctx = NULL;
+        AVFilterContext *volumefilter_ctx = NULL;
         AVFilterContext *noisefilter_ctx = NULL;
-        static char args_strbuf[1512];
-        if (resources_dir_path != NULL && resources_dir_path[0] != '\0')
+        AVFilterContext *afftdnfilter_ctx = NULL;
+        AVFilterContext *speechnormfilter_ctx = NULL;
+        AVFilterContext *aformat_out_ctx = NULL;
+
+        // ---------- abuffer (source: exactly the device format) ----------
+        // Describe the real channel layout of the device instead of guessing
+        // "mono" or "stereo", so multi-channel devices are handled correctly.
+        char channel_str[128];
+        if (av_channel_layout_describe(&global_audio_codec_ctx->ch_layout, channel_str, sizeof(channel_str)) < 0)
         {
-            // The model file name is appended directly to the resources
-            // directory, so make sure the directory ends with a path
-            // separator. Without this the file name is glued onto the last
-            // directory name and the model fails to load, which silently
-            // disables the whole filter chain.
-            size_t dir_len = strlen(resources_dir_path);
-            char last_char = resources_dir_path[dir_len - 1];
-            const char *separator = "";
-            if (last_char != '/' && last_char != '\\')
+            snprintf(channel_str, sizeof(channel_str), "%dC", global_audio_codec_ctx->ch_layout.nb_channels);
+        }
+        snprintf(args_strbuf, sizeof(args_strbuf),
+                "sample_rate=%d:sample_fmt=%s:channel_layout=%s",
+                global_audio_codec_ctx->sample_rate,
+                av_get_sample_fmt_name(global_audio_codec_ctx->sample_fmt),
+                channel_str);
+        fprintf(stderr, "abuffer: %s\n", args_strbuf);
+        err = add_audio_filter(filter_graph, "abuffer", args_strbuf, &abuffer_ctx);
+
+        // ---------- aformat #1: convert to the format arnndn needs ----------
+        // arnndn only accepts planar float (fltp) at 48000 Hz, mono. Converting
+        // here also lets the volume gain below work on floats, where it cannot
+        // clip (integer samples would clip and distort).
+        if (err >= 0)
+        {
+            err = add_audio_filter(filter_graph, "aformat",
+                    "sample_fmts=fltp:sample_rates=48000:channel_layouts=mono", &aformat_in_ctx);
+        }
+
+        // ---------- volume: fixed pre-gain before arnndn ----------
+        // The bundled arnndn treats frames below about -14 dBFS as silence, so
+        // quiet speech would be removed as noise. Lift the signal by a fixed
+        // +12 dB first. A fixed gain keeps the waveform and pitch intact (a
+        // peak normalizer here would be dominated by noise and distort speech).
+        if (err >= 0)
+        {
+            err = add_audio_filter(filter_graph, "volume", "volume=12dB", &volumefilter_ctx);
+        }
+
+        // ---------- arnndn: RNNoise neural noise suppression ----------
+        if (err >= 0)
+        {
+            if (resources_dir_path != NULL && resources_dir_path[0] != '\0')
             {
-                separator = "/";
+                // Append a path separator only when the directory does not
+                // already end with one, so the model file name is not glued
+                // onto the last directory name (which would fail to load).
+                size_t dir_len = strlen(resources_dir_path);
+                char last_char = resources_dir_path[dir_len - 1];
+                const char *separator = "";
+                if (last_char != '/' && last_char != '\\')
+                {
+                    separator = "/";
+                }
+                snprintf(args_strbuf, sizeof(args_strbuf), "m=%s%slq.rnnn", resources_dir_path, separator);
             }
-            snprintf(args_strbuf, sizeof(args_strbuf), "m=%s%slq.rnnn", resources_dir_path, separator);
+            else
+            {
+                snprintf(args_strbuf, sizeof(args_strbuf), "m=lq.rnnn");
+            }
+            fprintf(stderr, "arnndn filter: %s\n", args_strbuf);
+            err = add_audio_filter(filter_graph, "arnndn", args_strbuf, &noisefilter_ctx);
         }
-        else
+
+        // ---------- afftdn: FFT denoiser for steady residual noise ----------
+        // Removes leftover vacuum hum/hiss and street rumble that RNNoise leaves
+        // behind. tn=1 lets it track the noise floor; gs=3 limits gain smoothing.
+        if (err >= 0)
         {
-            snprintf(args_strbuf, sizeof(args_strbuf), "m=lq.rnnn");
+            err = add_audio_filter(filter_graph, "afftdn", "nr=12:nf=-50:tn=1:gs=3", &afftdnfilter_ctx);
         }
-        fprintf(stderr, "arnndn filter: %s\n", args_strbuf);
 
-
-        int err_filter = avfilter_graph_create_filter(&noisefilter_ctx, noisefilter, NULL, args_strbuf, NULL, filter_graph);
-        if (err_filter < 0) {
-            fprintf(stderr, "ERROR: error initializing noise filter\n");
-            filter_init_error = 1;
-        }
-        // ---------- here is the actual filter ----------
-
-        if (filter_init_error == 1)
+        // ---------- speechnorm: gentle levelling, NOT a noise amplifier ----------
+        // e/c are LINEAR factors (not dB): e=2:c=2 is about +/-6 dB, p=0.95 is
+        // the target peak. t=0.02 bypasses near-silent windows so residual noise
+        // is not pumped up between words (the old e=20:c=20 raised noise a lot).
+        if (err >= 0)
         {
+            err = add_audio_filter(filter_graph, "speechnorm", "e=2:c=2:p=0.95:t=0.02", &speechnormfilter_ctx);
+        }
+
+        // ---------- aformat #2: pin the exact JNI output format ----------
+        // s16 / 48000 Hz / mono is what the FIFO consumer expects, so the
+        // filtered frames can be written straight into the FIFO with no
+        // resampling.
+        if (err >= 0)
+        {
+            err = add_audio_filter(filter_graph, "aformat",
+                    "sample_fmts=s16:sample_rates=48000:channel_layouts=mono", &aformat_out_ctx);
+        }
+
+        // ---------- abuffersink ----------
+        if (err >= 0)
+        {
+            err = add_audio_filter(filter_graph, "abuffersink", NULL, &abuffersink_ctx);
+        }
+
+        // ---------- link the filters, only if all were created ----------
+        // input ==> abuffer -> aformat_in -> volume -> arnndn -> afftdn
+        //           -> speechnorm -> aformat_out -> abuffersink ==> output
+        if (err >= 0)
+        {
+            err = avfilter_link(abuffer_ctx, 0, aformat_in_ctx, 0);
+        }
+        if (err >= 0)
+        {
+            err = avfilter_link(aformat_in_ctx, 0, volumefilter_ctx, 0);
+        }
+        if (err >= 0)
+        {
+            err = avfilter_link(volumefilter_ctx, 0, noisefilter_ctx, 0);
+        }
+        if (err >= 0)
+        {
+            err = avfilter_link(noisefilter_ctx, 0, afftdnfilter_ctx, 0);
+        }
+        if (err >= 0)
+        {
+            err = avfilter_link(afftdnfilter_ctx, 0, speechnormfilter_ctx, 0);
+        }
+        if (err >= 0)
+        {
+            err = avfilter_link(speechnormfilter_ctx, 0, aformat_out_ctx, 0);
+        }
+        if (err >= 0)
+        {
+            err = avfilter_link(aformat_out_ctx, 0, abuffersink_ctx, 0);
+        }
+
+        if (err < 0)
+        {
+            // A filter is missing or a link failed: drop the graph and run
+            // unfiltered rather than dereferencing NULL contexts.
+            fprintf(stderr, "audio filter chain unavailable (error %d), running unfiltered\n", err);
             avfilter_graph_free(&filter_graph);
         }
         else
         {
-            // ---------- abuffer ----------
-            AVFilter *abuffer = avfilter_get_by_name("abuffer");
-            // Describe the real channel layout of the device instead of
-            // guessing "mono" or "stereo". The old guess labelled any device
-            // with more than two channels as "stereo", so abuffer rejected
-            // every frame and the filtered path produced silence.
-            char channel_str[128];
-            if (av_channel_layout_describe(&global_audio_codec_ctx->ch_layout, channel_str, sizeof(channel_str)) < 0)
+            err = avfilter_graph_config(filter_graph, NULL);
+            if (err < 0)
             {
-                // Fall back to a plain channel count when the layout cannot
-                // be described (for example an unknown layout).
-                snprintf(channel_str, sizeof(channel_str), "%dC", global_audio_codec_ctx->ch_layout.nb_channels);
-            }
-            memset(args_strbuf, 0, sizeof(args_strbuf));
-            snprintf(args_strbuf, sizeof(args_strbuf),
-                    "sample_rate=%d:sample_fmt=%s:channel_layout=%s",
-                    global_audio_codec_ctx->sample_rate,
-                    av_get_sample_fmt_name(global_audio_codec_ctx->sample_fmt),
-                    channel_str
-                    );
-            fprintf(stderr, "abuffer: %s\n", args_strbuf);
-            int err = avfilter_graph_create_filter(&abuffer_ctx, abuffer, NULL, args_strbuf, NULL, filter_graph);
-            if (err < 0) {
-                fprintf(stderr, "ERROR: error initializing abuffer filter\n");
-            }
-            // ---------- abuffer ----------
-
-#if 0
-            // -------- loudnorm 1 filter --------
-            AVFilter *loudnorm1filter = avfilter_get_by_name("loudnorm");
-            if (!loudnorm1filter) {
-                fprintf(stderr, "ERROR: Could not find the loudnorm1 filter\n");
-            }
-            AVFilterContext *loudnorm1filter_ctx = NULL;
-            int err2 = avfilter_graph_create_filter(&loudnorm1filter_ctx, loudnorm1filter, NULL, NULL, NULL, filter_graph);
-            if (err2 < 0) {
-                fprintf(stderr, "ERROR: error initializing loudnorm1 filter\n");
-            }
-            // -------- loudnorm 1 filter --------
-
-            // -------- loudnorm 2 filter --------
-            AVFilter *loudnorm2filter = avfilter_get_by_name("loudnorm");
-            if (!loudnorm2filter) {
-                fprintf(stderr, "ERROR: Could not find the loudnorm2 filter\n");
-            }
-            AVFilterContext *loudnorm2filter_ctx = NULL;
-            int err3 = avfilter_graph_create_filter(&loudnorm2filter_ctx, loudnorm2filter, NULL, NULL, NULL, filter_graph);
-            if (err3 < 0) {
-                fprintf(stderr, "ERROR: error initializing loudnorm2 filter\n");
-            }
-            // -------- loudnorm 2 filter --------
-
-#endif
-
-            // -------- speechnorm filter --------
-            AVFilter *speechnormfilter = avfilter_get_by_name("speechnorm");
-            if (!speechnormfilter) {
-                fprintf(stderr, "ERROR: Could not find the speechnorm filter\n");
-            }
-            AVFilterContext *speechnormfilter_ctx = NULL;
-            static char speechnormfilter_strbuf[512];
-            snprintf(speechnormfilter_strbuf, sizeof(speechnormfilter_strbuf), "e=20:c=20:l=1");
-            fprintf(stderr, "volume: %s\n", speechnormfilter_strbuf);
-            int err4 = avfilter_graph_create_filter(&speechnormfilter_ctx, speechnormfilter, NULL, speechnormfilter_strbuf, NULL, filter_graph);
-            if (err4 < 0) {
-                fprintf(stderr, "ERROR: error initializing speechnorm filter\n");
-            }
-            // -------- speechnorm filter --------
-
-            // -------- volume filter --------
-            AVFilter *volumefilter = avfilter_get_by_name("volume");
-            if (!volumefilter) {
-                fprintf(stderr, "ERROR: Could not find the volume filter\n");
-            }
-            AVFilterContext *volumefilter_ctx = NULL;
-            static char volumefilter_strbuf[512];
-            // double voln = 2.50;
-            char *vols = "10dB";
-            snprintf(volumefilter_strbuf, sizeof(volumefilter_strbuf), "volume=%s", vols);
-            fprintf(stderr, "volume: %s\n", volumefilter_strbuf);
-
-            int err5 = avfilter_graph_create_filter(&volumefilter_ctx, volumefilter, NULL, volumefilter_strbuf, NULL, filter_graph);
-            if (err5 < 0) {
-                fprintf(stderr, "ERROR: error initializing volume filter\n");
-            }
-            // -------- volume filter --------
-
-
-            // ---------- aformat ----------
-            /* Create the aformat filter;
-            * it ensures that the output is of the format we want. */
-            AVFilter *aformat = avfilter_get_by_name("aformat");
-            if (!aformat) {
-                fprintf(stderr, "ERROR: Could not find the aformat filter\n");
-            }
-            aformat_ctx = avfilter_graph_alloc_filter(filter_graph, aformat, "aformat");
-            if (!aformat_ctx) {
-                fprintf(stderr, "ERROR: Could not allocate the aformat instance.\n");
-            }
-            /* passing the options is in a string of the form
-            * key1=value1:key2=value2.... */
-            memset(args_strbuf, 0, sizeof(args_strbuf));
-            snprintf(args_strbuf, sizeof(args_strbuf),
-                    "sample_fmts=%s:sample_rates=%d:channel_layouts=%s",
-                    av_get_sample_fmt_name(global_audio_codec_ctx->sample_fmt),
-                    global_audio_codec_ctx->sample_rate,
-                    channel_str
-                    );
-            err = avfilter_init_str(aformat_ctx, args_strbuf);
-            if (err < 0) {
-                fprintf(stderr, "ERROR: Could not initialize the aformat filter.\n");
-            }
-            // ---------- aformat ----------
-
-            // ---------- abuffersink ----------
-            AVFilter *abuffersink = avfilter_get_by_name("abuffersink");
-            int err_abuffersink = avfilter_graph_create_filter(&abuffersink_ctx, abuffersink,
-                    NULL, NULL, NULL, filter_graph);
-            if (err_abuffersink < 0) {
-                fprintf(stderr, "ERROR: error initializing abuffersink filter\n");
-            }
-            // ---------- abuffersink ----------
-
-            // *************************
-            //
-            //   abuffer:     This provides the endpoint where you can feed the decoded samples from the input.
-            //   aformat:     This converts the samples to the samplefreq, channel layout,
-            //                  and sample format required by the output.
-            //   abuffersink: This provides the endpoint where you can read the samples after
-            //                they have passed through the filter chain.
-            //
-            // input ==> abuffer_ctx -> noisefilter_ctx -> volumefilter_ctx -> speechnormfilter_ctx -> aformat_ctx -> abuffersink_ctx ==> output
-            //
-            if (err >= 0) err = avfilter_link(abuffer_ctx, 0, noisefilter_ctx, 0);
-            if (err >= 0) err = avfilter_link(noisefilter_ctx, 0, volumefilter_ctx, 0);
-            if (err >= 0) err = avfilter_link(volumefilter_ctx, 0, speechnormfilter_ctx, 0);
-            if (err >= 0) err = avfilter_link(speechnormfilter_ctx, 0, aformat_ctx, 0);
-            if (err >= 0) err = avfilter_link(aformat_ctx, 0, abuffersink_ctx, 0);
-            if (err < 0) {
-                fprintf(stderr, "ERROR: error connecting filters\n");
-            }
-
-            int err_fgraph = avfilter_graph_config(filter_graph, NULL);
-            if (err_fgraph < 0) {
-                fprintf(stderr, "ERROR: error configuring the filter graph\n");
+                fprintf(stderr, "audio filter graph config failed (error %d), running unfiltered\n", err);
                 avfilter_graph_free(&filter_graph);
-            } else {
+            }
+            else
+            {
                 use_filter = 1;
                 fprintf(stderr, "OK: using filter\n");
             }
@@ -1120,54 +1112,34 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
                     {
                         // push the audio data from decoded frame into the filtergraph
                         int err_filter_in = av_buffersrc_write_frame(abuffer_ctx, frame);
-                        if (err_filter_in < 0) {
+                        if (err_filter_in < 0)
+                        {
                             fprintf(stderr, "ERROR: error writing audio frame to buffersrc\n");
-                        } else {
+                        }
+                        else
+                        {
                             // fprintf(stderr, "OK: writing audio frame to buffersrc\n");
                         }
                         // run USING the filter -----------------------
-                        for (;;) {
+                        for (;;)
+                        {
                             int err = av_buffersink_get_frame(abuffersink_ctx, oframe);
                             if (err == AVERROR_EOF || err == AVERROR(EAGAIN))
+                            {
                                 break;
-                            if (err < 0) {
+                            }
+                            if (err < 0)
+                            {
                                 fprintf(stderr, "ERROR: error reading buffer from buffersink\n");
                                 break;
                             }
 
-                            // Work out the output sample count, including the samples still
-                            // buffered inside the resampler (swr_get_delay), so the output
-                            // buffer is always large enough.
-                            num_samples = av_rescale_rnd(swr_get_delay(swr_ctx, global_audio_codec_ctx->sample_rate) + oframe->nb_samples,
-                                                                                out_sample_rate,
-                                                                                global_audio_codec_ctx->sample_rate,
-                                                                                AV_ROUND_UP);
-
-                            int alloc_ret = av_samples_alloc_array_and_samples(&converted_samples,
-                                        NULL,
-                                        out_channels,
-                                        num_samples,
-                                        AV_SAMPLE_FMT_S16,
-                                        0);
-                            int samples_out = 0;
-                            if (alloc_ret >= 0)
-                            {
-                                samples_out = swr_convert(swr_ctx,
-                                        converted_samples,
-                                        num_samples,
-                                        (const uint8_t **)oframe->extended_data,
-                                        oframe->nb_samples);
-                                if (samples_out < 0)
-                                {
-                                    samples_out = 0;
-                                }
-
-                                // Write only the samples that were actually produced. Writing
-                                // the whole buffer would push uninitialised memory into the
-                                // audio FIFO and add noise/clicks.
-                                const int want_write_bytes = (samples_out * out_channels * out_bytes_per_sample);
-                                __attribute__((unused)) size_t written_bytes = fifo_buffer_write(audio_pcm_buffer, converted_samples[0], want_write_bytes);
-                            }
+                            // The filter chain already outputs s16/48000/mono
+                            // (aformat #2), so write the frame samples straight
+                            // into the FIFO - no resampling is needed here.
+                            num_samples = oframe->nb_samples;
+                            const int want_write_bytes = (num_samples * out_channels * out_bytes_per_sample);
+                            __attribute__((unused)) size_t written_bytes = fifo_buffer_write(audio_pcm_buffer, oframe->data[0], want_write_bytes);
 
                             audio_delay_in_bytes = (out_samples * out_channels * out_bytes_per_sample) * global_audio_delay_factor; // n x 60 ms delay
                             if (fifo_buffer_data_available(audio_pcm_buffer) >= (out_samples * out_channels * out_bytes_per_sample) + (audio_delay_in_bytes))
@@ -1211,8 +1183,6 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
                                 }
                             }
 
-                            av_freep(&converted_samples[0]);
-                            av_freep(&converted_samples);
                         }
                         // run USING the filter -----------------------
                     }
