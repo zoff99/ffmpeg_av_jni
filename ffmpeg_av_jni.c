@@ -900,9 +900,24 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
         AVFilter *noisefilter = avfilter_get_by_name("arnndn");
         AVFilterContext *noisefilter_ctx = NULL;
         static char args_strbuf[1512];
-        if (resources_dir_path) {
-            snprintf(args_strbuf, sizeof(args_strbuf), "m=%slq.rnnn", resources_dir_path);
-        } else {
+        if (resources_dir_path != NULL && resources_dir_path[0] != '\0')
+        {
+            // The model file name is appended directly to the resources
+            // directory, so make sure the directory ends with a path
+            // separator. Without this the file name is glued onto the last
+            // directory name and the model fails to load, which silently
+            // disables the whole filter chain.
+            size_t dir_len = strlen(resources_dir_path);
+            char last_char = resources_dir_path[dir_len - 1];
+            const char *separator = "";
+            if (last_char != '/' && last_char != '\\')
+            {
+                separator = "/";
+            }
+            snprintf(args_strbuf, sizeof(args_strbuf), "m=%s%slq.rnnn", resources_dir_path, separator);
+        }
+        else
+        {
             snprintf(args_strbuf, sizeof(args_strbuf), "m=lq.rnnn");
         }
         fprintf(stderr, "arnndn filter: %s\n", args_strbuf);
