@@ -788,7 +788,7 @@ static void *ffmpeg_thread_video_in_capture_func(void *data)
 static int add_audio_filter(AVFilterGraph *graph, const char *name, const char *args, AVFilterContext **filter_ctx)
 {
     *filter_ctx = NULL;
-    AVFilter *filter = avfilter_get_by_name(name);
+    const AVFilter *filter = avfilter_get_by_name(name);
     if (filter == NULL)
     {
         fprintf(stderr, "audio filter '%s' is not available in this build\n", name);
