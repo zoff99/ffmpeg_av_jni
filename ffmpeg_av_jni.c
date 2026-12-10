@@ -1117,25 +1117,39 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
                                 break;
                             }
 
-                            num_samples = av_rescale_rnd(oframe->nb_samples,
-                                                                out_sample_rate,
-                                                                global_audio_codec_ctx->sample_rate,
-                                                                AV_ROUND_UP);
+                            // Work out the output sample count, including the samples still
+                            // buffered inside the resampler (swr_get_delay), so the output
+                            // buffer is always large enough.
+                            num_samples = av_rescale_rnd(swr_get_delay(swr_ctx, global_audio_codec_ctx->sample_rate) + oframe->nb_samples,
+                                                                                out_sample_rate,
+                                                                                global_audio_codec_ctx->sample_rate,
+                                                                                AV_ROUND_UP);
 
-                            av_samples_alloc_array_and_samples(&converted_samples,
+                            int alloc_ret = av_samples_alloc_array_and_samples(&converted_samples,
                                         NULL,
                                         out_channels,
                                         num_samples,
                                         AV_SAMPLE_FMT_S16,
                                         0);
-                            __attribute__((unused)) int samples_out = swr_convert(swr_ctx,
-                                    converted_samples,
-                                    num_samples,
-                                    (const uint8_t **)oframe->extended_data,
-                                    oframe->nb_samples);
+                            int samples_out = 0;
+                            if (alloc_ret >= 0)
+                            {
+                                samples_out = swr_convert(swr_ctx,
+                                        converted_samples,
+                                        num_samples,
+                                        (const uint8_t **)oframe->extended_data,
+                                        oframe->nb_samples);
+                                if (samples_out < 0)
+                                {
+                                    samples_out = 0;
+                                }
 
-                            const int want_write_bytes = (num_samples * out_channels * out_bytes_per_sample);
-                            __attribute__((unused)) size_t written_bytes = fifo_buffer_write(audio_pcm_buffer, converted_samples[0], want_write_bytes);
+                                // Write only the samples that were actually produced. Writing
+                                // the whole buffer would push uninitialised memory into the
+                                // audio FIFO and add noise/clicks.
+                                const int want_write_bytes = (samples_out * out_channels * out_bytes_per_sample);
+                                __attribute__((unused)) size_t written_bytes = fifo_buffer_write(audio_pcm_buffer, converted_samples[0], want_write_bytes);
+                            }
 
                             audio_delay_in_bytes = (out_samples * out_channels * out_bytes_per_sample) * global_audio_delay_factor; // n x 60 ms delay
                             if (fifo_buffer_data_available(audio_pcm_buffer) >= (out_samples * out_channels * out_bytes_per_sample) + (audio_delay_in_bytes))
@@ -1187,25 +1201,39 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
                     else
                     {
                         // run without filter -----------------------
-                        num_samples = av_rescale_rnd(frame->nb_samples,
-                                                            out_sample_rate,
-                                                            global_audio_codec_ctx->sample_rate,
-                                                            AV_ROUND_UP);
+                        // Work out the output sample count, including the samples still
+                        // buffered inside the resampler (swr_get_delay), so the output
+                        // buffer is always large enough.
+                        num_samples = av_rescale_rnd(swr_get_delay(swr_ctx, global_audio_codec_ctx->sample_rate) + frame->nb_samples,
+                                                                            out_sample_rate,
+                                                                            global_audio_codec_ctx->sample_rate,
+                                                                            AV_ROUND_UP);
 
-                        av_samples_alloc_array_and_samples(&converted_samples,
+                        int alloc_ret = av_samples_alloc_array_and_samples(&converted_samples,
                                     NULL,
                                     out_channels,
                                     num_samples,
                                     AV_SAMPLE_FMT_S16,
                                     0);
-                        __attribute__((unused)) int samples_out = swr_convert(swr_ctx,
-                                converted_samples,
-                                num_samples,
-                                (const uint8_t **)frame->extended_data,
-                                frame->nb_samples);
+                        int samples_out = 0;
+                        if (alloc_ret >= 0)
+                        {
+                            samples_out = swr_convert(swr_ctx,
+                                    converted_samples,
+                                    num_samples,
+                                    (const uint8_t **)frame->extended_data,
+                                    frame->nb_samples);
+                            if (samples_out < 0)
+                            {
+                                samples_out = 0;
+                            }
 
-                        const int want_write_bytes = (num_samples * out_channels * out_bytes_per_sample);
-                        __attribute__((unused)) size_t written_bytes = fifo_buffer_write(audio_pcm_buffer, converted_samples[0], want_write_bytes);
+                            // Write only the samples that were actually produced. Writing
+                            // the whole buffer would push uninitialised memory into the
+                            // audio FIFO and add noise/clicks.
+                            const int want_write_bytes = (samples_out * out_channels * out_bytes_per_sample);
+                            __attribute__((unused)) size_t written_bytes = fifo_buffer_write(audio_pcm_buffer, converted_samples[0], want_write_bytes);
+                        }
 
                         audio_delay_in_bytes = (out_samples * out_channels * out_bytes_per_sample) * global_audio_delay_factor; // n x 60 ms delay
                         if (fifo_buffer_data_available(audio_pcm_buffer) >= (out_samples * out_channels * out_bytes_per_sample) + (audio_delay_in_bytes))
