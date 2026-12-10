@@ -938,13 +938,16 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
         {
             // ---------- abuffer ----------
             AVFilter *abuffer = avfilter_get_by_name("abuffer");
-            const char *channel_str_mono = "mono";
-            const char *channel_str_stereo = "stereo";
-            char *channel_str;
-            if (global_audio_codec_ctx->ch_layout.nb_channels == 1) {
-                channel_str = channel_str_mono;
-            } else {
-                channel_str = channel_str_stereo;
+            // Describe the real channel layout of the device instead of
+            // guessing "mono" or "stereo". The old guess labelled any device
+            // with more than two channels as "stereo", so abuffer rejected
+            // every frame and the filtered path produced silence.
+            char channel_str[128];
+            if (av_channel_layout_describe(&global_audio_codec_ctx->ch_layout, channel_str, sizeof(channel_str)) < 0)
+            {
+                // Fall back to a plain channel count when the layout cannot
+                // be described (for example an unknown layout).
+                snprintf(channel_str, sizeof(channel_str), "%dC", global_audio_codec_ctx->ch_layout.nb_channels);
             }
             memset(args_strbuf, 0, sizeof(args_strbuf));
             snprintf(args_strbuf, sizeof(args_strbuf),
