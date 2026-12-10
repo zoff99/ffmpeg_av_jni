@@ -1009,9 +1009,16 @@ static void *ffmpeg_thread_audio_in_capture_func(void *data)
         // e/c are LINEAR factors (not dB): e=2:c=2 is about +/-6 dB, p=0.95 is
         // the target peak. t=0.02 bypasses near-silent windows so residual noise
         // is not pumped up between words (the old e=20:c=20 raised noise a lot).
+        //
+        // p and t are written as integer fractions (95/100, 2/100) instead of
+        // decimals (0.95, 0.02). FFmpeg parses these DOUBLE options with the
+        // locale-dependent strtod, so in a locale that uses ',' as the decimal
+        // separator a value like "0.95" fails to parse and disables the whole
+        // chain. The fraction form uses only integers and the '/' operator, so
+        // it evaluates to the same value in every locale.
         if (err >= 0)
         {
-            err = add_audio_filter(filter_graph, "speechnorm", "e=2:c=2:p=0.95:t=0.02", &speechnormfilter_ctx);
+            err = add_audio_filter(filter_graph, "speechnorm", "e=2:c=2:p=95/100:t=2/100", &speechnormfilter_ctx);
         }
 
         // ---------- aformat #2: pin the exact JNI output format ----------
