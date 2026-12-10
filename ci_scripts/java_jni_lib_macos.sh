@@ -117,6 +117,7 @@ $mac_os_min_version \
 -framework AudioToolbox \
 -framework CoreAudio \
 -framework AVFoundation \
+-framework IOKit \
 -framework CoreMedia \
 -framework CoreVideo \
 -framework CoreGraphics \
@@ -152,6 +153,7 @@ gcc $CFLAGS \
 -framework AudioToolbox \
 -framework CoreAudio \
 -framework AVFoundation \
+-framework IOKit \
 -framework CoreMedia \
 -framework CoreVideo \
 -framework CoreGraphics \
